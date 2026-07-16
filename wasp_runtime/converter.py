@@ -1,13 +1,16 @@
-"""WASP Converter: end-to-end dense model to WASP format conversion.
+"""WASP Converter v2: dense model to WASP with Knowledge Distillation.
 
-Orchestrates profiling, decomposition, and assembly into a runnable WASP model.
+Pipeline:
+1. Profile activations on calibration data
+2. Decompose each FFN via high-rank SVD + identity expert init
+3. Fine-tune expert signatures via KD to match dense outputs
+4. Build runnable WASP model
 """
 
 import sys
 import os
 import time
 from pathlib import Path
-from typing import Optional
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -15,94 +18,91 @@ import torch
 import torch.nn as nn
 
 from wasp_runtime.profiler import DenseModelProfiler
-from wasp_runtime.decomposer import FFNDecomposer, WASPLayerParams
+from wasp_runtime.decomposer import FFNDecomposer, KnowledgeDistiller, WASPLayerParams
 
 
-@torch.no_grad()
 def convert_gpt2_to_wasp(
     model: nn.Module,
     calibration_ids: torch.Tensor,
-    rank: int = 64,
-    n_experts: int = 4096,
-    grid_size: int = 64,
+    rank: int = 256,
+    n_experts: int = 1024,
+    grid_size: int = 32,
     d_key: int = 32,
     max_samples: int = 4096,
+    kd_steps: int = 500,
+    kd_lr: float = 1e-3,
     device: torch.device = torch.device("cpu"),
 ) -> list[WASPLayerParams]:
-    """Convert a GPT-2 model's FFN layers to WASP format.
+    """Convert GPT-2 FFN layers to WASP format with KD fine-tuning."""
 
-    Args:
-        model: HuggingFace GPT2LMHeadModel
-        calibration_ids: [n_seqs, seq_len] token ids for profiling
-        rank: WASP signature rank
-        n_experts: number of expert signatures per layer
-        grid_size: PKM grid dimension (n_experts = grid_size^2 for full grid)
-        d_key: routing key dimension
-        max_samples: max calibration tokens
-        device: compute device
-
-    Returns:
-        list of WASPLayerParams, one per FFN layer
-    """
     model = model.to(device).eval()
 
-    print("Step 1/3: Profiling activations...")
+    # Step 1: Profile
+    print("Step 1/4: Profiling activations...")
     t0 = time.time()
     profiler = DenseModelProfiler(model, device)
     profiles = profiler.profile(calibration_ids, max_samples=max_samples)
-    print(f"  Profiling done in {time.time()-t0:.1f}s ({len(profiles)} layers)\n")
+    print(f"  Done in {time.time()-t0:.1f}s\n")
 
-    print("Step 2/3: Decomposing FFN layers...")
-    decomposer = FFNDecomposer(
-        rank=rank, n_experts=n_experts,
-        grid_size=grid_size, d_key=d_key,
-    )
+    # Step 2: Decompose
+    print("Step 2/4: Decomposing FFN layers (rank={})...".format(rank))
+    decomposer = FFNDecomposer(rank=rank, n_experts=n_experts,
+                               grid_size=grid_size, d_key=d_key)
 
     wasp_layers = []
     for profile in profiles:
         t0 = time.time()
-
-        # Get the dense weights
         block = model.transformer.h[profile.layer_idx]
         mlp = block.mlp
 
-        # GPT-2: c_fc.weight is [d_ff, d_model], c_proj.weight is [d_model, d_ff]
-        W1 = mlp.c_fc.weight.detach().cpu()    # [d_ff, d_model]
-        W2 = mlp.c_proj.weight.detach().cpu()   # [d_model, d_ff]
+        W1 = mlp.c_fc.weight.detach().cpu()
+        W2 = mlp.c_proj.weight.detach().cpu()
+        b1 = mlp.c_fc.bias.detach().cpu() if mlp.c_fc.bias is not None else None
+        b2 = mlp.c_proj.bias.detach().cpu() if mlp.c_proj.bias is not None else None
 
-        wasp_params = decomposer.decompose(W1, W2, profile)
+        params = decomposer.decompose(W1, W2, profile, bias1=b1, bias2=b2)
+        print(f"  Layer {profile.layer_idx}: base_error={params.base_error:.4f}, "
+              f"{time.time()-t0:.1f}s")
+        wasp_layers.append(params)
 
-        elapsed = time.time() - t0
-        print(f"  Layer {profile.layer_idx}: rank={rank}, experts={n_experts}, "
-              f"error={wasp_params.reconstruction_error:.4f}, {elapsed:.1f}s")
+    # Step 3: Knowledge Distillation
+    if kd_steps > 0:
+        print(f"\nStep 3/4: Knowledge Distillation ({kd_steps} steps/layer)...")
+        distiller = KnowledgeDistiller(lr=kd_lr, n_steps=kd_steps)
 
-        wasp_layers.append(wasp_params)
+        # Collect dense FFN inputs/outputs
+        print("  Collecting dense model targets...")
+        layer_data = distiller._collect_dense_targets(model, calibration_ids, device)
 
-    print(f"\nStep 3/3: Summary")
-    errors = [w.reconstruction_error for w in wasp_layers]
-    print(f"  Layers converted: {len(wasp_layers)}")
-    print(f"  Mean reconstruction error: {sum(errors)/len(errors):.4f}")
-    print(f"  Max reconstruction error:  {max(errors):.4f}")
+        for wl in wasp_layers:
+            i = wl.layer_idx
+            print(f"  Layer {i}:")
+            torch.cuda.empty_cache() if device.type == "cuda" else None
 
-    # Memory comparison
+            wl = distiller.distill_layer(
+                wl,
+                layer_data[i]["inputs"],
+                layer_data[i]["outputs"],
+                device,
+            )
+            wasp_layers[i] = wl
+    else:
+        print("\nStep 3/4: Skipping KD (kd_steps=0)")
+
+    # Step 4: Summary
+    print(f"\nStep 4/4: Summary")
     d_model = profiles[0].input_covariance.shape[0]
     d_ff = profiles[0].hidden_activations.shape[1]
     n_layers = len(wasp_layers)
 
-    dense_params = n_layers * (d_model * d_ff + d_ff * d_model)
-    wasp_params_count = n_layers * (
-        d_model * rank + rank * d_model +  # shared soma
-        n_experts * rank * 2 +              # expert signatures
-        grid_size * d_key * 2               # router keys
-    )
-    active_per_token = n_layers * (
-        d_model * rank + rank * d_model +  # shared soma (always loaded)
-        8 * rank * 2                        # ~8 active experts
-    )
+    dense_ffn = n_layers * (d_model * d_ff * 2)  # W1 + W2
+    wasp_ffn = n_layers * (d_model * rank * 2 + n_experts * rank * 2 +
+                           grid_size * d_key * 2 + d_model * d_key * 2)
+    active = n_layers * (d_model * rank * 2 + 8 * rank * 2)
 
-    print(f"\n  Dense FFN params:     {dense_params:>12,}")
-    print(f"  WASP FFN params:      {wasp_params_count:>12,}")
-    print(f"  Active per token:     {active_per_token:>12,}")
-    print(f"  Bandwidth reduction:  {100*(1-active_per_token/dense_params):.1f}%")
+    print(f"  Dense FFN:   {dense_ffn:>12,} params")
+    print(f"  WASP FFN:    {wasp_ffn:>12,} params")
+    print(f"  Active/tok:  {active:>12,} params")
+    print(f"  Reduction:   {100*(1-active/dense_ffn):.1f}%")
 
     return wasp_layers

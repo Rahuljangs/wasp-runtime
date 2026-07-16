@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.DS_Store
+*.egg-info/
+.env
+.venv/
+checkpoints/
+outputs/
+*.pt
+*.bin
+data_cache/

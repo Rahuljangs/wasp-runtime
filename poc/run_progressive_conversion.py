@@ -307,15 +307,17 @@ def main():
         progress = json.loads(progress_file.read_text())
         start_layer = progress["next_layer"]
         print(f"Resuming from layer {start_layer} (layers {start_layer+1}-11 already done)")
-        # Load student state
+
+        # First convert the already-done layers structurally (replace MLP modules)
+        for i in range(start_layer + 1, 12):
+            wasp_ffn, _ = convert_single_layer(student, i, cal_ids, device)
+            if wasp_ffn:
+                converted_ffns.append(wasp_ffn)
+
+        # Now load the trained weights (structure matches)
         student.load_state_dict(
             torch.load(SAVE_DIR / "student_state.pt", map_location=device, weights_only=True)
         )
-        # Collect already-converted FFNs
-        for i in range(start_layer + 1, 12):
-            block = student.transformer.h[i]
-            if hasattr(block.mlp, 'wasp_ffn'):
-                converted_ffns.append(block.mlp.wasp_ffn)
 
     # --- Progressive conversion: layer 11 → 10 → 9 → ... → 0 ---
     print("=" * 60)

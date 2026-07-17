@@ -92,24 +92,60 @@ def save_atomic(state, path):
 
 def convert_single_layer(model, layer_idx, cal_ids, device):
     """Convert one layer's FFN to WASP and return the WASP module."""
-    from wasp_runtime.profiler import DenseModelProfiler
+    from wasp_runtime.profiler import LayerProfile
     from wasp_runtime.decomposer import FFNDecomposer
     from wasp_runtime.inference import WASPInferenceFFN, WASPMLPWrapper
-
-    profiler = DenseModelProfiler(model, device)
-    profiles = profiler.profile(cal_ids, max_samples=2048)
-    profile = profiles[layer_idx]
 
     block = model.transformer.h[layer_idx]
     mlp = block.mlp
 
-    # Get original weights (handle both Conv1D and wrapped MLP)
-    if hasattr(mlp, 'c_fc'):
-        W1 = mlp.c_fc.weight.detach().cpu()
-        W2 = mlp.c_proj.weight.detach().cpu()
-        b2 = mlp.c_proj.bias.detach().cpu() if mlp.c_proj.bias is not None else None
-    else:
-        return None, None  # already converted
+    # Check if already converted
+    if not hasattr(mlp, 'c_fc'):
+        return None, None
+
+    W1 = mlp.c_fc.weight.detach().cpu()
+    W2 = mlp.c_proj.weight.detach().cpu()
+    b2 = mlp.c_proj.bias.detach().cpu() if mlp.c_proj.bias is not None else None
+
+    # Profile just this layer's inputs by hooking only this MLP
+    d_model = W1.shape[0]
+    d_ff = W1.shape[1]
+    captured_inputs = []
+    captured_hiddens = []
+
+    def input_hook(module, inp, out):
+        x = inp[0] if isinstance(inp, tuple) else inp
+        captured_inputs.append(x.detach().reshape(-1, x.shape[-1]).cpu())
+
+    def hidden_hook(module, inp, out):
+        captured_hiddens.append(out.detach().reshape(-1, out.shape[-1]).cpu())
+
+    h1 = mlp.c_fc.register_forward_hook(input_hook)
+    h2 = mlp.c_fc.register_forward_hook(hidden_hook)
+
+    model.eval()
+    with torch.no_grad():
+        for i in range(0, min(len(cal_ids), 16), 4):
+            batch = cal_ids[i:i+4].to(device)
+            model(batch)
+
+    h1.remove()
+    h2.remove()
+
+    inputs = torch.cat(captured_inputs, dim=0)[:2048]
+    hiddens = torch.cat(captured_hiddens, dim=0)[:2048]
+
+    mean = inputs.mean(dim=0)
+    centered = inputs - mean
+    cov = (centered.T @ centered) / max(len(centered) - 1, 1)
+
+    profile = LayerProfile(
+        layer_idx=layer_idx,
+        input_mean=mean,
+        input_covariance=cov,
+        hidden_activations=hiddens,
+        n_samples=len(inputs),
+    )
 
     decomposer = FFNDecomposer(rank=RANK, n_experts=N_EXPERTS, grid_size=32, d_key=32)
     wp = decomposer.decompose(W1, W2, profile, bias2=b2)

@@ -203,16 +203,22 @@ def adaptive_convert_layer(teacher, student, layer_idx, train_data, test_data,
         {"rank": 384, "steps": 20000, "lr": 5e-4, "name": "high-rank-long"},
     ]
 
-    # Save student state before conversion (to rollback if needed)
-    student_backup = {k: v.clone() for k, v in student.state_dict().items()}
+    # Save full model for rollback between strategies
+    student_backup_state = deepcopy(student).cpu().state_dict()
+    original_mlp = student.transformer.h[layer_idx].mlp  # save original MLP ref
 
-    for strat in strategies:
+    for strat_idx, strat in enumerate(strategies):
         print(f"      Strategy: {strat['name']} (rank={strat['rank']}, "
               f"steps={strat['steps']}, lr={strat['lr']})")
         t0 = time.time()
 
-        # Rollback to pre-conversion state
-        student.load_state_dict(student_backup)
+        # Rollback: rebuild from backup if not the first attempt
+        if strat_idx > 0:
+            # Restore the original MLP for this layer so we can re-convert
+            student.transformer.h[layer_idx].mlp = original_mlp
+            # Reload weights (structure now matches backup)
+            student.load_state_dict(
+                {k: v.to(device) for k, v in student_backup_state.items()})
 
         # Convert
         wasp_ffn = convert_layer(student, layer_idx, cal_ids, device,

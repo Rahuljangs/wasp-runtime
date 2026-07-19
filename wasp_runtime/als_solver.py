@@ -25,6 +25,24 @@ class ALSResult:
     time_sec: float
 
 
+def _kmeans(data: torch.Tensor, n_clusters: int, n_iters: int = 30) -> torch.Tensor:
+    """Simple K-means, returns assignments [n]."""
+    n = data.shape[0]
+    perm = torch.randperm(n)[:min(n_clusters, n)]
+    centroids = data[perm].clone()
+    if len(perm) < n_clusters:
+        extra = torch.randn(n_clusters - len(perm), data.shape[1]) * 0.01
+        centroids = torch.cat([centroids, extra], dim=0)
+    for _ in range(n_iters):
+        dists = torch.cdist(data, centroids)
+        assignments = dists.argmin(dim=1)
+        for k in range(n_clusters):
+            mask = (assignments == k)
+            if mask.sum() > 0:
+                centroids[k] = data[mask].mean(dim=0)
+    return assignments
+
+
 def approximate_gelu_inverse(y: torch.Tensor) -> torch.Tensor:
     """Approximate inverse of GELU for positive values.
     
@@ -116,11 +134,8 @@ def solve_experts_als(
     # Better: use pseudoinverse for more accurate projection
     # Y_proj = Y_out @ torch.linalg.pinv(W_up).T   # more accurate but slower
     
-    # Cluster inputs to assign experts
-    # Use K-means on the projected inputs H
-    from wasp_runtime.decomposer import FFNDecomposer
-    decomposer = FFNDecomposer()
-    _, assignments = decomposer._kmeans(H, n_clusters=n_experts, n_iters=30)
+    # Cluster inputs to assign experts via K-means
+    assignments = _kmeans(H, n_clusters=n_experts, n_iters=30)
     
     # Initialize signatures
     D = torch.ones(n_experts, rank)

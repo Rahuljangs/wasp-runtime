@@ -189,7 +189,7 @@ def compute_expert_compensations(model, partition_info, cal_ids, device):
             model(cal_ids[i:i+4].to(device))
         h.remove()
 
-        X = torch.cat(inputs, dim=0)[:4096].float()
+        X = torch.cat(inputs, dim=0)[:4096].float().to(W1.device)
 
         # Compute mean output for each expert group
         compensations = []

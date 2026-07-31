@@ -290,12 +290,11 @@ def main():
     print("METHOD A: OBS Weight Compensation")
     print(f"{'='*60}")
     mA = deepcopy(teacher).to(device)
-    for p, info in zip(profiles, ffn_layers):
+    ffn_a = detect_ffn_layers(mA)
+    for p, info_a in zip(profiles, ffn_a):
         part = partition_neurons(p, n_experts=n_experts)
-        mlp = info["mlp"]
-        info_copy = detect_ffn_layers(mA)[p.layer_idx]
-        mlp_a = info_copy["mlp"]
-        info_copy["block"].mlp = OBSSparseFFN(
+        mlp_a = info_a["mlp"]
+        info_a["block"].mlp = OBSSparseFFN(
             part, mlp_a.c_fc.weight.detach(), mlp_a.c_proj.weight.detach(),
             mlp_a.c_fc.bias.detach(), mlp_a.c_proj.bias.detach(),
             H_inv=None, top_k=top_k,

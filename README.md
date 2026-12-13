@@ -27,6 +27,10 @@ python -u poc/run_conversion_poc.py
 
 Dense FFN → Profiling → KLT-SVD Decomposition → Expert Clustering → Router Init → WASP Model
 
+## Related project
+
+[WASP LLM](https://github.com/Rahuljangs/wasp-llm) contains the sparse architecture and training-from-scratch experiments. This runtime repository explores converting existing dense models.
+
 ## License
 
 This repository's original code and documentation are available under the [MIT License](LICENSE), copyright (c) 2026 Rahul Jangir. Dependencies, downloaded model weights, tokenizers, and datasets retain their own terms; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for dependencies and research attribution.

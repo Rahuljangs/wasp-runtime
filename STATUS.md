@@ -111,4 +111,4 @@ Priority order:
 
 ## Related Repository
 
-**SparseLLM** (https://github.com/Rahuljangs/SparseLLM) -- Training WASP architecture from scratch. Contains the core WASP modules, Phase 0/1 training, and benchmarks.
+**WASP LLM** (https://github.com/Rahuljangs/wasp-llm) -- Training WASP architecture from scratch. Contains the core WASP modules, Phase 0/1 training, and benchmarks.
